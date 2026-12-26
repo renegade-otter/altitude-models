@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.12,<3.15"
 # dependencies = [
 #   "torch==2.15.0",
 #   "transformers==5.22.1",
@@ -19,9 +19,10 @@
 # [tool.uv.sources]
 # torch = { index = "pytorch-cpu" }
 # ///
-"""Makes the assets of a release of Altitude's model files: the face detector, downloaded, and the two Scene models with
-SigLIP 2's text side, exported from their Hugging Face checkpoints at pinned revisions. Each is written to `dist/`
-beside this script, with a `SHA256SUMS` over them all. The classes named below are Altitude's.
+"""Makes the assets of a release of Altitude's model files: the face detector, downloaded, the face mesh, converted from
+Google's MediaPipe bundle, and the two Scene models with SigLIP 2's text side, exported from their Hugging Face
+checkpoints at pinned revisions. Each is written to `dist/` beside this script, with a `SHA256SUMS` over them all. The
+classes named below are Altitude's.
 
     dist/dinov2_vitb14.onnx                DINOv2 ViT-B/14, facebook/dinov2-base (Apache 2.0), for `OnnxSceneEmbedder`:
                                            the pooled CLS token, 768 floats
@@ -34,13 +35,21 @@ beside this script, with a `SHA256SUMS` over them all. The classes named below a
                                            `OnnxDescribeEmbedder` maps into memory
     dist/siglip2_tokenizer.tsv             The checkpoint's tokenizer for `Siglip2Tokenizer`, a line per piece
     dist/face_detection_yunet_2023mar.onnx YuNet, OpenCV Zoo (MIT), for `FaceDetectionService`: face boxes and landmarks
+    dist/face_landmarks_mediapipe.onnx     MediaPipe's face mesh, Google (Apache 2.0): 478 3D face landmarks
     dist/SHA256SUMS                        The SHA-256 of each file above, in the format of `sha256sum`
 
 ArcFace, the face embedding net of `FaceDetectionService`, is not among them: its licence is InsightFace's
 non-commercial research licence, so the application downloads it from its own pinned source and it is not hosted here.
 
 YuNet is downloaded from a pinned commit of OpenCV Zoo and checked against its pinned SHA-256; a mismatch fails the run
-and writes nothing. The checkpoints, their weights, configs and tokenizer, are loaded at a pinned Hugging Face revision
+and writes nothing. The face mesh is `face_landmarks_detector.tflite` of version 1 of Google's Face Landmarker bundle,
+downloaded and checked in the same way, and converted by tf2onnx in an environment of its own, which `uv` makes: the
+TensorFlow it needs does not install beside the versions pinned above. It takes one input named `input_12`, float32 of
+shape [1, 3, 256, 256], RGB scaled to 0..1, and its output `Identity` holds the x, y and z of each landmark, in pixels
+of that input. Before it is written, it is compared with the TFLite model on the sample image to a max absolute
+difference of 1e-3 in every output.
+
+The checkpoints, their weights, configs and tokenizer, are loaded at a pinned Hugging Face revision
 each (`DINOV2_REVISION`, `SIGLIP2_REVISION`), so that a release's source is known and can be exported again;
 README.md records each release's revisions and its versions of torch and transformers, which a run prints.
 
@@ -87,12 +96,12 @@ Run:
     uv run export-models.py [--force] [path/to/sample.jpg]
 
 A file already in `dist/` is skipped, so a run that failed part of the way picks up where it stopped: YuNet when its
-SHA-256 matches, a Scene model when its file exists, the text side when its three files exist. The skip goes by name
-alone, so a release starts from an empty `dist/`, or `--force` downloads and exports them all again. `SHA256SUMS` is
-written again on every run, over the release files (`RELEASE_FILES`) as they are in `dist/` at its end. Before it is
-written the run fails, removing any `SHA256SUMS` already there, if `dist/` holds anything but the release files: the
-leftover `.part` or `.unchecked` file of a killed run, or a file of an earlier release, which an upload of `dist/`
-would ship.
+SHA-256 matches, the face mesh and a Scene model when its file exists, the text side when its three files exist. The
+skip goes by name alone, so a release starts from an empty `dist/`, or `--force` downloads and exports them all again.
+`SHA256SUMS` is written again on every run, over the release files (`RELEASE_FILES`) as they are in `dist/` at its end.
+Before it is written the run fails, removing any `SHA256SUMS` already there, if `dist/` holds anything but the release
+files: the leftover `.part` or `.unchecked` file of a killed run, or a file of an earlier release, which an upload of
+`dist/` would ship.
 The sample defaults to a photo from OpenCV's samples (`SAMPLE`), downloaded at a pinned commit into a temporary
 directory and checked against its pinned SHA-256. The first run downloads the CPU build of torch into uv's cache, and an
 export its checkpoint (a few hundred MB) into Hugging Face's cache. The versions pinned above are the newest at the time
@@ -106,8 +115,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,7 +164,25 @@ YUNET = DownloadSpec(
     file="face_detection_yunet_2023mar.onnx",
 )
 
-# The photo the Scene exports are checked on when none is given: a person on a field, 548x342, from OpenCV's samples.
+# Google's Face Landmarker bundle, a zip; the face mesh is the one file of it that is used.
+FACE_LANDMARKER = DownloadSpec(
+    name="face landmarker",
+    url=(
+        "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+    ),
+    sha256="64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+    size=3_758_596,
+    file="face_landmarker.task",
+)
+FACE_MESH_TFLITE = "face_landmarks_detector.tflite"
+FACE_MESH_FILE = "face_landmarks_mediapipe.onnx"
+FACE_MESH_SIDE = 256
+FACE_MESH_MAX_ABS_DIFF = 1e-3
+# TensorFlow 2.15 has no build for a Python over 3.11.
+TF2ONNX_PYTHON = "3.11"
+TF2ONNX_PACKAGES = ["tensorflow==2.15.1", "tf2onnx==1.16.1", "onnx==1.17.0"]
+
+# The photo the exports are checked on when none is given: a person on a field, 548x342, from OpenCV's samples.
 SAMPLE = DownloadSpec(
     name="sample",
     url="https://raw.githubusercontent.com/opencv/opencv/913c266b4aa102c3c9d0507c794137de76f42bf6/samples/data/messi5.jpg",
@@ -204,6 +235,63 @@ def download(spec: DownloadSpec, directory: Path, force: bool) -> Path:
     partial.replace(path)
     print(f"   wrote {path}: {received / 1_000:.1f} kB")
     return path
+
+
+# Runs the TFLite model on input.npy (NHWC) and saves its outputs by name, in the environment that has TensorFlow.
+TFLITE_REFERENCE = f"""
+import numpy as np, tensorflow as tf
+model = tf.lite.Interpreter("{FACE_MESH_TFLITE}")
+model.allocate_tensors()
+model.set_tensor(model.get_input_details()[0]["index"], np.load("input.npy"))
+model.invoke()
+np.savez("reference.npz", **{{out["name"]: model.get_tensor(out["index"]) for out in model.get_output_details()}})
+"""
+
+
+def export_face_mesh(sample: Path, scratch: Path, force: bool) -> None:
+    final_path = OUTPUT_DIR / FACE_MESH_FILE
+    if final_path.is_file() and not force:
+        print(f"== face mesh: {final_path.relative_to(REPO_ROOT)} is in place; skipped")
+        return
+    with zipfile.ZipFile(download(FACE_LANDMARKER, scratch, force)) as bundle:
+        bundle.extract(FACE_MESH_TFLITE, scratch)
+
+    side = FACE_MESH_SIDE
+    image = Image.open(sample).convert("RGB").resize((side, side), Image.Resampling.BOX)
+    pixels = np.asarray(image, dtype=np.float32)[np.newaxis, ...] / 255.0
+    np.save(scratch / "input.npy", pixels)
+
+    python = [os.environ.get("UV", "uv"), "run", "--isolated", "--no-project", "--python", TF2ONNX_PYTHON]
+    python += [arg for package in TF2ONNX_PACKAGES for arg in ("--with", package)] + ["python"]
+    # Run in the scratch directory on bare file names: tf2onnx writes the path it is given into the model.
+    subprocess.run(
+        [*python, "-m", "tf2onnx.convert", "--tflite", FACE_MESH_TFLITE, "--output", FACE_MESH_FILE]
+        + ["--opset", str(OPSET), "--inputs-as-nchw", "input_12"],
+        cwd=scratch,
+        check=True,
+    )
+    subprocess.run([*python, "-c", TFLITE_REFERENCE], cwd=scratch, check=True)
+
+    converted = scratch / FACE_MESH_FILE
+    onnx.checker.check_model(str(converted))
+    session = ort.InferenceSession(str(converted), providers=["CPUExecutionProvider"])
+    reference = np.load(scratch / "reference.npz")
+    names = [output.name for output in session.get_outputs()]
+    if sorted(names) != sorted(reference.files):
+        raise SystemExit(f"face mesh: the ONNX outputs are {names}, the TFLite model's {reference.files}")
+    actual = session.run(names, {"input_12": np.ascontiguousarray(pixels.transpose(0, 3, 1, 2))})
+    for name, value in zip(names, actual):
+        if value.shape != reference[name].shape:
+            raise SystemExit(f"face mesh: {name} has shape {value.shape}, expected {reference[name].shape}")
+    max_diff = max(float(np.max(np.abs(value - reference[name]))) for name, value in zip(names, actual))
+    print(f"   max |onnx - tflite| on {sample.name}: {max_diff:.3g}")
+    if not np.isfinite(max_diff) or max_diff > FACE_MESH_MAX_ABS_DIFF:
+        raise SystemExit(f"face mesh: the conversion differs from TFLite by {max_diff:.3g}, over {FACE_MESH_MAX_ABS_DIFF}")
+
+    candidate = final_path.with_suffix(".onnx.unchecked")
+    shutil.copyfile(converted, candidate)
+    candidate.replace(final_path)
+    print(f"   wrote {final_path.relative_to(REPO_ROOT)}: {final_path.stat().st_size / 1_000_000:.1f} MB")
 
 
 # The Hugging Face checkpoints and the revisions (commits of their repositories) they are loaded at.
@@ -616,6 +704,7 @@ RELEASE_FILES = [
     TOKEN_EMBEDDINGS_FILE,
     TOKENIZER_FILE,
     YUNET.file,
+    FACE_MESH_FILE,
 ]
 
 
@@ -644,8 +733,8 @@ def write_checksums() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Makes the assets of a release in dist/: downloads YuNet, exports the two Scene models and SigLIP 2's text"
-            " side, and writes SHA256SUMS over them."
+            "Makes the assets of a release in dist/: downloads YuNet, converts the face mesh, exports the two Scene"
+            " models and SigLIP 2's text side, and writes SHA256SUMS over them."
         )
     )
     parser.add_argument("--force", action="store_true", help="download and export every model again")
@@ -662,6 +751,7 @@ def main() -> None:
             f"torch {torch.__version__}, transformers {transformers.__version__}, onnx {onnx.__version__},"
             f" onnxruntime {ort.__version__}; sample {sample}"
         )
+        export_face_mesh(sample, Path(scratch), args.force)
         for spec in MODELS:
             export(spec, sample, args.force)
     export_text(args.force)

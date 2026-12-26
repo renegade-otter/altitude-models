@@ -18,12 +18,13 @@ A release's file is at:
 | `siglip2_token_embeddings.f16` | 393 MB | That table: 256,000 rows of 768 little-endian float16, row = token ID | `google/siglip2-base-patch16-256` | [Apache 2.0](LICENSE-APACHE-2.0) |
 | `siglip2_tokenizer.tsv` | 6 MB | The checkpoint's tokenizer, a line per piece: ID, merge score, matched whole, piece | `google/siglip2-base-patch16-256` | [Apache 2.0](LICENSE-APACHE-2.0) |
 | `face_detection_yunet_2023mar.onnx` | 233 kB | YuNet, the face detector: face boxes and five landmarks | [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet) at commit `f12e127`, as published | [MIT](LICENSE-YUNET-MIT), Copyright (c) 2020 Shiqi Yu |
+| `face_landmarks_mediapipe.onnx` | 4.9 MB | MediaPipe's face mesh: 478 3D face landmarks | `face_landmarks_detector.tflite` of Google's [Face Landmarker bundle](https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task), version 1, converted to ONNX | [Apache 2.0](LICENSE-APACHE-2.0), as its [model card](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf) states |
 | `SHA256SUMS` | | The SHA-256 of each file above, in the format of `sha256sum` | | |
 | `LICENSE-APACHE-2.0`, `LICENSE-YUNET-MIT`, `NOTICE` | | The licences of the files above and a notice of their sources, as in this repository | | |
 
 The four SigLIP 2 files are one checkpoint split for the way Altitude reads it: the table stays out of the text tower's
 graph so that it can be mapped into memory, where a description reads 64 of its rows. `export-models.py` describes each
-file's inputs, outputs and format, and the checks an export passes against PyTorch before it is written.
+file's inputs, outputs and format, and the checks an export passes against its original before it is written.
 
 To check a downloaded set:
 
@@ -31,17 +32,19 @@ To check a downloaded set:
 
 ## Licences
 
-The DINOv2 and SigLIP 2 files are derived from their checkpoints, which are under the Apache License 2.0: the text is
-in [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0). YuNet is under the MIT License, in
+The DINOv2 and SigLIP 2 files are derived from their checkpoints, which are under the Apache License 2.0: the text is in
+[`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0). The face mesh is under the same licence. YuNet is under the MIT License, in
 [`LICENSE-YUNET-MIT`](LICENSE-YUNET-MIT), the licence file of YuNet's directory in OpenCV Zoo at the pinned commit.
-[`NOTICE`](NOTICE) lists each file's source and what was done to it: the DINOv2 and SigLIP 2 files are converted to
-ONNX from the original checkpoints, and SigLIP 2's text side is split into a text tower, a float16 token-embedding
-table and a tokenizer table. The three files are attached to every release beside the model files.
+[`NOTICE`](NOTICE) lists each file's source and what was done to it: the DINOv2 and SigLIP 2 files are converted to ONNX
+from the original checkpoints, the face mesh from its TFLite model, and SigLIP 2's text side is split into a text tower,
+a float16 token-embedding table and a tokenizer table. The three files are attached to every release beside the model
+files.
 
 ## Releases
 
 The checkpoint revisions each release is exported from, and the versions of torch and transformers it is exported
-with. YuNet is the file of OpenCV Zoo at commit `f12e12798e8314f7c074a6656816c048dcc95b7a` in every release.
+with. YuNet is the file of OpenCV Zoo at commit `f12e12798e8314f7c074a6656816c048dcc95b7a` in every release, and the
+face mesh is converted from version 1 of Google's bundle with tf2onnx 1.16.1 on TensorFlow 2.15.1.
 
 | Tag | `facebook/dinov2-base` | `google/siglip2-base-patch16-256` | torch | transformers |
 |---|---|---|---|---|
@@ -49,8 +52,8 @@ with. YuNet is the file of OpenCV Zoo at commit `f12e12798e8314f7c074a6656816c04
 
 The files of v1 were exported before the checkpoint revisions were pinned, DINOv2's on 2026-11-04 and SigLIP 2's on
 2026-11-14, so v1's exact source revisions are not recorded; its torch version is the one its ONNX files name as their
-producer. Later releases record theirs: the revisions are the ones `export-models.py` pins (`DINOV2_REVISION`,
-`SIGLIP2_REVISION`), and the versions the ones its run prints.
+producer. The face mesh was added to v1 on 2026-12-25. Later releases record theirs: the revisions are the ones
+`export-models.py` pins (`DINOV2_REVISION`, `SIGLIP2_REVISION`), and the versions the ones its run prints.
 
 ## How Altitude uses a release
 
@@ -73,12 +76,14 @@ application moves to it with new pins.
         dist/siglip2_token_embeddings.f16 \
         dist/siglip2_tokenizer.tsv \
         dist/face_detection_yunet_2023mar.onnx \
+        dist/face_landmarks_mediapipe.onnx \
         dist/SHA256SUMS \
         LICENSE-APACHE-2.0 LICENSE-YUNET-MIT NOTICE
 
-`export-models.py` downloads YuNet from its pinned commit and checks it against its pinned SHA-256, exports the Scene
-models and SigLIP 2's text side from their Hugging Face checkpoints, checking each export against PyTorch, and writes
-everything with `SHA256SUMS` into `dist/`, which git ignores. Its dependencies are pinned in its header; `uv` installs
+`export-models.py` downloads YuNet from its pinned commit and checks it against its pinned SHA-256, converts the face
+mesh from Google's bundle, pinned in the same way, checking it against the TFLite model, exports the Scene models and
+SigLIP 2's text side from their Hugging Face checkpoints, checking each export against PyTorch, and writes everything
+with `SHA256SUMS` into `dist/`, which git ignores. Its dependencies are pinned in its header; `uv` installs
 them, the CPU build of torch among them. `uv run export-models.py --help` lists its options.
 
 A release starts from an empty `dist/`. The script skips a file already there by its name alone, so that a run that
